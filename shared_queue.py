@@ -61,28 +61,126 @@ class CorruptQueue(ValueError):
     pass
 
 
+class ShrinkError(Exception):
+    """A capacity-shrink request was refused for a structural reason."""
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+SHRINK_STATE_SUFFIX = '.dqshrink-state'
+SHRINK_STAGE_SUFFIX = '.dqshrink-stage'
+
+
 # ---------------------------------------------------------------------------
 # Low level mapping helpers (the original Queue path, factored out so the
 # transaction apply can use the same locked slot operations)
 # ---------------------------------------------------------------------------
 
 @contextmanager
+def _locked_file(path, mode='r+b'):
+    """Open *path* and hold its exclusive flock, retrying after a switch.
+
+    A shrink switch may atomically replace the file while a caller is blocked
+    on the old inode's lock.  After acquiring the lock we verify that the
+    descriptor still names the file reachable through *path*; if it does not,
+    the descriptor is dropped and the operation retries on the new file.
+    """
+    while True:
+        stream = open(path, mode)
+        retry = False
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            try:
+                current = os.stat(path)
+            except FileNotFoundError:
+                retry = True
+            else:
+                opened = os.fstat(stream.fileno())
+                if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
+                    retry = True
+            if not retry:
+                yield stream
+        finally:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            finally:
+                stream.close()
+        if not retry:
+            return
+
+
+@contextmanager
 def _mapped(path):
     """Open *path* r+b, take the exclusive file lock and mmap it."""
-    stream = open(path, 'r+b')
-    mapped = None
-    try:
-        fcntl.flock(stream, fcntl.LOCK_EX)
+    with _locked_file(path) as stream:
         size = os.fstat(stream.fileno()).st_size
         if size < HEADER.size:
             raise CorruptQueue('missing header')
-        mapped = mmap.mmap(stream.fileno(), size)
-        yield mapped
-    finally:
-        if mapped is not None:
-            mapped.close()
-        fcntl.flock(stream, fcntl.LOCK_UN)
-        stream.close()
+        with mmap.mmap(stream.fileno(), size) as mapped:
+            yield mapped
+
+
+def _canonical(path):
+    """The one logical queue identity: the canonical path string.
+
+    Auxiliary migration files are derived from it, so every process that
+    names the same file (through a relative path, a symlink, ...) addresses
+    the same logical queue and the same migration."""
+    return os.path.realpath(os.path.abspath(os.fspath(path)))
+
+
+def _shrink_state_path(path):
+    return _canonical(path) + SHRINK_STATE_SUFFIX
+
+
+def _shrink_stage_path(path):
+    return _canonical(path) + SHRINK_STAGE_SUFFIX
+
+
+def _load_shrink_state(path):
+    """Return the migration state for *path*, or ``None`` when inactive.
+
+    Callers hold the queue file lock, which also serializes state changes.
+    """
+    state_path = _shrink_state_path(path)
+    try:
+        with open(state_path, 'rb') as stream:
+            payload = json.loads(stream.read().decode('utf-8'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise CorruptQueue('unreadable shrink state') from exc
+    if (not isinstance(payload, dict) or payload.get('version') != 1
+            or type(payload.get('target')) is not int
+            or type(payload.get('max_payload')) is not int
+            or type(payload.get('count')) is not int
+            or payload.get('mode') not in (STATE_MODE_FILL, STATE_MODE_READY)):
+        raise CorruptQueue('invalid shrink state')
+    target = payload['target']
+    pos = payload.get('pos')
+    if type(pos) is not int or not 0 <= pos <= target:
+        raise CorruptQueue('invalid shrink state cursor')
+    if not 1 <= target <= 4096 or not 1 <= payload['max_payload'] <= 65536 \
+            or payload['count'] < 0:
+        raise CorruptQueue('invalid shrink state geometry')
+    return {
+        'version': 1,
+        'target': target,
+        'max_payload': payload['max_payload'],
+        'mode': payload['mode'],
+        'pos': pos,
+        'count': payload['count'],
+    }
+
+
+def _store_shrink_state(path, state):
+    payload = json.dumps(state, separators=(',', ':')).encode('utf-8')
+    state_path = _shrink_state_path(path)
+    tmp = state_path + '.tmp'
+    _write_bytes_fsync(tmp, payload)
+    os.replace(tmp, state_path)
 
 
 def _geometry_of(mapped):
@@ -116,6 +214,298 @@ def _read_head(path):
         return payload
 
 
+def _slot_payload(mapped, slot, capacity, max_payload):
+    """Read and validate the payload stored in physical *slot*."""
+    position = HEADER.size + slot * (SLOT.size + max_payload)
+    length, digest = SLOT.unpack_from(mapped, position)
+    if length > max_payload:
+        raise CorruptQueue('invalid message length')
+    begin = position + SLOT.size
+    payload = bytes(mapped[begin:begin + length])
+    if zlib.crc32(payload) != digest:
+        raise CorruptQueue('message checksum differs')
+    return payload
+
+
+def _write_slot(mapped, slot, payload, max_payload):
+    if len(payload) > max_payload:
+        raise ValueError('payload exceeds slot capacity')
+    position = HEADER.size + slot * (SLOT.size + max_payload)
+    SLOT.pack_into(mapped, position, len(payload), zlib.crc32(payload))
+    begin = position + SLOT.size
+    mapped[begin:begin + len(payload)] = payload
+
+
+# -- capacity shrink migration ---------------------------------------------
+#
+# A shrink builds a shadow target mapping beside the live queue; the live
+# mapping keeps its old geometry, contents and length until the final atomic
+# switch.  While a shrink is active, admission is limited by the target
+# capacity and already accepted messages remain consumable in FIFO order.
+#
+# The stage file is itself a valid mapping with the target geometry.  Stage
+# slot k (k < pos) holds the k-th message that had not been returned to a
+# caller when the stage was built.  Because both geometries share one slot
+# stride, slot k has the same byte offset in the live mapping and the stage;
+# a move reads from the live slot and writes to the stage slot.  Readiness
+# means the stage holds exactly the current live FIFO, so ``finish_shrink``
+# can atomically replace the queue file with the stage.
+
+STATE_MODE_FILL = 'fill'
+STATE_MODE_READY = 'ready'
+
+
+def _stage_path(path):
+    return _shrink_stage_path(path)
+
+
+def _load_stage(path):
+    try:
+        with open(_stage_path(path), 'rb') as stream:
+            return stream.read()
+    except FileNotFoundError:
+        return None
+
+
+def _stage_messages(stage, target, max_payload):
+    """Validate the stage header and return its staged messages.
+
+    Any unusable stage is reported as :class:`CorruptQueue`; the stage is an
+    auxiliary file, never the source of truth, so callers rebuild it from the
+    live queue rather than propagating the failure.
+    """
+    try:
+        magic, capacity, mp, head, count = HEADER.unpack_from(stage)
+    except struct.error as exc:
+        raise CorruptQueue('truncated shrink stage') from exc
+    if (magic != MAGIC or capacity != target or mp != max_payload or head != 0
+            or count > target
+            or len(stage) != HEADER.size + target * (SLOT.size + max_payload)):
+        raise CorruptQueue('invalid shrink stage geometry')
+    messages = []
+    for index in range(count):
+        position = HEADER.size + index * (SLOT.size + max_payload)
+        length, digest = SLOT.unpack_from(stage, position)
+        if length > max_payload:
+            raise CorruptQueue('invalid message length')
+        begin = position + SLOT.size
+        payload = bytes(stage[begin:begin + length])
+        if zlib.crc32(payload) != digest:
+            raise CorruptQueue('message checksum differs')
+        messages.append(payload)
+    return messages
+
+
+def _new_stage(target, max_payload):
+    data = bytearray(HEADER.pack(MAGIC, target, max_payload, 0, 0))
+    data.extend(b'\x00' * (target * (SLOT.size + max_payload)))
+    return data
+
+
+def _write_stage(path, stage):
+    _write_bytes_fsync(_stage_path(path), bytes(stage))
+
+
+def _live_prefix(mapped, head, count, capacity, max_payload, limit):
+    """Read and validate the first *limit* live messages."""
+    limit = min(limit, count)
+    return [_slot_payload(mapped, (head + index) % capacity, capacity, max_payload)
+            for index in range(limit)]
+
+
+def _stage_matches_live(path, state, mapped):
+    """True when the stage is exactly the current live FIFO."""
+    capacity, max_payload, head, count = _geometry_of(mapped)
+    if count > state['target'] or state['mode'] != STATE_MODE_READY:
+        return False
+    stage = _load_stage(path)
+    if stage is None:
+        return False
+    try:
+        staged = _stage_messages(stage, state['target'], max_payload)
+    except CorruptQueue:
+        return False
+    if len(staged) != count or state['pos'] != count:
+        return False
+    return staged == _live_prefix(mapped, head, count, capacity,
+                                  max_payload, count)
+
+
+def _advance_migration(path, mapped, state, budget):
+    """Copy at most *budget* live messages into the stage.
+
+    Returns the number of writes performed.  The live queue is only read.
+    A stage that no longer agrees with the live FIFO prefix is discarded and
+    rebuilt inside the same call, so every call that still has work moves at
+    least one message.
+    """
+    capacity, max_payload, head, count = _geometry_of(mapped)
+    target = state['target']
+    if target > capacity or state['max_payload'] != max_payload:
+        raise CorruptQueue('shrink state disagrees with the queue geometry')
+    if count > target:
+        # Backlog above the target: consumers must drain it first.
+        return 0
+
+    usable = False
+    stage = _load_stage(path)
+    if stage is not None:
+        try:
+            staged = _stage_messages(stage, target, max_payload)
+        except CorruptQueue:
+            staged = None
+        if staged is not None and len(staged) == state['pos'] \
+                and len(staged) <= count:
+            prefix = _live_prefix(mapped, head, len(staged), capacity,
+                                  max_payload, len(staged))
+            if staged == prefix:
+                usable = True
+                stage = bytearray(stage)
+    if not usable:
+        # A message was accepted/returned since the snapshot: rebuild the
+        # stage from the current live FIFO and continue in this call.
+        stage = _new_stage(target, max_payload)
+        state['pos'] = 0
+        state['count'] = 0
+
+    pos = state['pos']
+    moved = 0
+    while pos < count and moved < budget:
+        payload = _slot_payload(mapped, (head + pos) % capacity,
+                                capacity, max_payload)
+        position = HEADER.size + pos * (SLOT.size + max_payload)
+        SLOT.pack_into(stage, position, len(payload), zlib.crc32(payload))
+        begin = position + SLOT.size
+        stage[begin:begin + len(payload)] = payload
+        pos += 1
+        moved += 1
+        HEADER.pack_into(stage, 0, MAGIC, target, max_payload, 0, pos)
+    state['pos'] = pos
+    state['count'] = pos
+    state['mode'] = STATE_MODE_READY if pos >= count else STATE_MODE_FILL
+    _write_stage(path, stage)
+    _store_shrink_state(path, state)
+    return moved
+
+
+def _set_put_limit(state, capacity):
+    if state is None:
+        return capacity
+    return min(state['target'], capacity)
+
+
+def _shrink_step(path, max_moves):
+    with _locked_file(path) as stream:
+        state = _load_shrink_state(path)
+        if state is None:
+            raise ShrinkError('no_shrink')
+        size = os.fstat(stream.fileno()).st_size
+        with mmap.mmap(stream.fileno(), size) as mapped:
+            capacity, max_payload, _head, count = _geometry_of(mapped)
+            if state['max_payload'] != max_payload:
+                raise CorruptQueue('shrink target disagrees with queue geometry')
+            if count > state['target']:
+                # Backlog above the target: no relocation yet; consumers must
+                # first bring the live count down.
+                return 0, False
+            moved = _advance_migration(path, mapped, state, max_moves)
+            return moved, _stage_matches_live(path, state, mapped)
+
+
+def _begin_shrink(path, target_capacity):
+    with _locked_file(path) as stream:
+        state = _load_shrink_state(path)
+        if state is not None:
+            raise ShrinkError('active')
+        size = os.fstat(stream.fileno()).st_size
+        with mmap.mmap(stream.fileno(), size) as mapped:
+            capacity, max_payload, _head, _count = _geometry_of(mapped)
+        if not target_capacity < capacity:
+            raise ValueError('target capacity must be smaller than the current capacity')
+        state = {
+            'version': 1,
+            'target': target_capacity,
+            'max_payload': max_payload,
+            'mode': STATE_MODE_FILL,
+            'pos': 0,
+            'count': 0,
+        }
+        _store_shrink_state(path, state)
+
+
+def _finish_shrink(path):
+    with _locked_file(path) as stream:
+        state = _load_shrink_state(path)
+        if state is None:
+            raise ShrinkError('no_shrink')
+        size = os.fstat(stream.fileno()).st_size
+        with mmap.mmap(stream.fileno(), size) as mapped:
+            _capacity, max_payload, _head, count = _geometry_of(mapped)
+            if state['max_payload'] != max_payload:
+                raise CorruptQueue('shrink target disagrees with queue geometry')
+            target = state['target']
+            stage_path = _stage_path(path)
+            stage = _load_stage(path)
+            if count == 0:
+                # Nothing is queued: there is no message to relocate, so the
+                # target mapping can be produced regardless of any leftover
+                # snapshot the stage may still contain.  Rewrite the header in
+                # place (the stage is auxiliary and never the source of truth),
+                # so no second same-sized temporary file is needed.
+                need_switch = True
+                expected = HEADER.size + target * (SLOT.size + max_payload)
+                if stage is None or len(stage) != expected:
+                    stage = _new_stage(target, max_payload)
+                    _write_bytes_fsync(stage_path, bytes(stage))
+                else:
+                    stage = bytearray(stage)
+                    HEADER.pack_into(stage, 0, MAGIC, target, max_payload, 0, 0)
+                    _write_bytes_fsync(stage_path, bytes(stage))
+            else:
+                # Re-judge at this call boundary: a snapshot that no longer
+                # equals the live FIFO is not switchable.  Progress and the
+                # old mapping length are preserved; a later step rebuilds it.
+                need_switch = _stage_matches_live(path, state, mapped)
+            if not need_switch:
+                return False
+            if (stage is None
+                    or len(stage) != HEADER.size + target * (SLOT.size + max_payload)):
+                return False
+            # Remove the migration marker *before* switching so that any
+            # operation which reaches the new file sees a plain queue rather
+            # than a stale "active shrink" record.  Operations still blocked
+            # on the old inode retry on the new one via the identity check.
+            for leftover in (_shrink_state_path(path),
+                             _shrink_state_path(path) + '.tmp'):
+                try:
+                    os.unlink(leftover)
+                except FileNotFoundError:
+                    pass
+            # Switch by atomic rename while holding the live file's lock.
+            # Any operation still blocked on the old inode notices the new
+            # inode when it finally acquires its lock and retries on the new
+            # file, so none can complete successfully on the detached mapping.
+            os.replace(stage_path, _canonical(path))
+            _fsync_directory(os.path.dirname(_canonical(path)))
+            # Only this migration's leftovers may be removed here.  The state
+            # file was already unlinked before the switch, so a shrink started
+            # by another process on the new inode is never touched.
+            try:
+                os.unlink(stage_path + '.tmp')
+            except FileNotFoundError:
+                pass
+        return True
+
+
+def _clear_migration(path):
+    for target in (_stage_path(path), _stage_path(path) + '.tmp',
+                   _shrink_state_path(path), _shrink_state_path(path) + '.tmp'):
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+
+
 def _raw_put(path, payload):
     if not isinstance(payload, bytes):
         raise ValueError('payload must be bytes')
@@ -123,12 +513,12 @@ def _raw_put(path, payload):
         capacity, max_payload, head, count = _geometry_of(mapped)
         if len(payload) > max_payload:
             raise ValueError('payload exceeds slot capacity')
-        if count == capacity:
+        state = _load_shrink_state(path)
+        # During a shrink, admission is limited by the target even while the
+        # old mapping still has physical free slots.
+        if count >= _set_put_limit(state, capacity):
             raise QueueFull('all slots occupied')
-        position = HEADER.size + (head + count) % capacity * (SLOT.size + max_payload)
-        SLOT.pack_into(mapped, position, len(payload), zlib.crc32(payload))
-        begin = position + SLOT.size
-        mapped[begin:begin + len(payload)] = payload
+        _write_slot(mapped, (head + count) % capacity, payload, max_payload)
         HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload, head, count + 1)
 
 
@@ -137,14 +527,7 @@ def _raw_take(path):
         capacity, max_payload, head, count = _geometry_of(mapped)
         if count == 0:
             return None
-        position = HEADER.size + head * (SLOT.size + max_payload)
-        length, digest = SLOT.unpack_from(mapped, position)
-        if length > max_payload:
-            raise CorruptQueue('invalid message length')
-        begin = position + SLOT.size
-        payload = bytes(mapped[begin:begin + length])
-        if zlib.crc32(payload) != digest:
-            raise CorruptQueue('message checksum differs')
+        payload = _slot_payload(mapped, head, capacity, max_payload)
         HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload,
                          (head + 1) % capacity, count - 1)
         return payload
@@ -220,6 +603,9 @@ class Queue:
         with open(path, 'xb') as stream:
             stream.truncate(HEADER.size + capacity * (SLOT.size + max_payload))
             stream.write(HEADER.pack(MAGIC, capacity, max_payload, 0, 0))
+        # Drop auxiliary files from any previous queue that used this path so
+        # the fresh mapping never starts with an inherited shrink record.
+        _clear_migration(path)
 
     def __init__(self, path):
         self.path = os.fspath(path)
@@ -229,11 +615,12 @@ class Queue:
             recover(root)
         with self._mapping() as mapped:
             self._geometry(mapped)
+            # A capacity shrink may have switched the file before this open.
+            self.capacity = _geometry_of(mapped)[0]
 
     @contextmanager
     def _mapping(self):
-        with open(self.path, 'r+b') as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        with _locked_file(self.path) as stream:
             size = os.fstat(stream.fileno()).st_size
             if size < HEADER.size:
                 raise CorruptQueue('missing header')
@@ -275,6 +662,49 @@ class Queue:
         with directory_lock(root):
             _recover_locked(root)
             return _read_head(self.path)
+
+    # -- live capacity shrink ------------------------------------------------
+
+    @staticmethod
+    def _reject_managed(path):
+        if managed_root_for_path(path) is not None:
+            raise ShrinkError('managed_queue')
+
+    @staticmethod
+    def _check_target(target_capacity):
+        if type(target_capacity) is not int or not 1 <= target_capacity <= 4096:
+            raise ValueError('target capacity must be an integer in 1..4096')
+
+    @staticmethod
+    def _check_moves(max_moves):
+        if type(max_moves) is not int or not 1 <= max_moves <= 32:
+            raise ValueError('max_moves must be an integer in 1..32')
+
+    def begin_shrink(self, target_capacity):
+        """Start shrinking this independent queue toward *target_capacity*.
+
+        Admission is immediately limited by the target; already accepted
+        messages stay consumed in FIFO order while migration runs in small
+        steps.  Only one shrink may be active per canonical path.
+        """
+        self._check_target(target_capacity)
+        self._reject_managed(self.path)
+        _begin_shrink(self.path, target_capacity)
+
+    def shrink_step(self, max_moves):
+        """Advance the migration by at most *max_moves* writes.
+
+        Returns ``(moved, ready)``.  ``ready`` means a following
+        :meth:`finish_shrink` call can switch the file without another move.
+        """
+        self._check_moves(max_moves)
+        self._reject_managed(self.path)
+        return _shrink_step(self.path, max_moves)
+
+    def finish_shrink(self):
+        """Switch to the target mapping when the migration is ready."""
+        self._reject_managed(self.path)
+        return _finish_shrink(self.path)
 
 
 # ---------------------------------------------------------------------------

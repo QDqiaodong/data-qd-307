@@ -14,6 +14,8 @@ The original `Queue` API is preserved exactly:
 * An exclusive `fcntl` lock serializes each operation; a checksum or length
   failure raises `CorruptQueue` and leaves the head item in place.
 * A successful `take` immediately frees the slot; wraparound keeps FIFO order.
+* An independent queue can shrink its capacity in place: `begin_shrink`,
+  `shrink_step` and `finish_shrink` (see "Live capacity shrink" below).
 
 On top of that, `Dispatcher` merges messages from several source queues into
 one result per group and appends the result to a candidate destination queue,
@@ -29,6 +31,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B dispatch_example.py
+.venv/bin/python -B shrink_example.py
 ```
 
 The baseline demo output:
@@ -46,6 +49,98 @@ recovered via existing Queue; east head = b'\x01east-body'
 re-dispatch after recovery: ((1, 'west'), (2, 'east'))
 example OK
 ```
+
+The shrink example ends with:
+
+```text
+begin_shrink returned: None
+put rejected at the old capacity: yes
+put rejected at exactly the target: yes
+child step: (1, False)
+migration ready; head is still b'A'
+file length after switch: 456 -> 384
+managed queue refused shrink: reason=managed_queue
+shrink example OK
+```
+
+## Live capacity shrink
+
+`Queue.create` fixes a capacity for the life of the mapping.  An independent
+queue (one whose directory was **not** attached with `Dispatcher.create`) can
+now shrink that capacity while producers and consumers keep running.  This
+section is a runnable example (`shrink_example.py`): admission is limited
+immediately, migration advances in short calls, and another process can pick
+up the same migration between calls.
+
+```python
+from shared_queue import Queue, QueueFull, ShrinkError
+
+queue = Queue('/var/run/my-queue')     # any process may hold its own object
+operator = Queue('/var/run/my-queue')  # the shrink caller may differ
+
+operator.begin_shrink(5)               # 1 <= target < current capacity
+# Admission is limited by the target from this point on:
+try:
+    queue.put(b'item')
+except QueueFull:
+    ...                                # even if the old file has free slots
+# Items accepted before `begin_shrink` stay in FIFO order:
+head = queue.peek()                    # unchanged until a consumer takes it
+queue.take()
+
+while True:                            # each call moves at most max_moves items
+    moved, ready = operator.shrink_step(1)   # (0: backlog/ready, 1..32)
+    if ready:
+        break
+
+operator.finish_shrink()               # True once the file is switched
+```
+
+Semantics:
+
+* `begin_shrink(target_capacity)` returns `None`.  `target_capacity` must be
+  an `int` (not `bool`) smaller than the current capacity; otherwise it raises
+  `ValueError`.  A second concurrent attempt on the same path raises
+  `ShrinkError` with `.reason == 'active'`.  Calling any of the three shrink
+  entry points on a queue attached with `Dispatcher.create` raises
+  `ShrinkError` with `.reason == 'managed_queue'`.
+* `shrink_step(max_moves)` (`1 <= max_moves <= 32`, no booleans) returns
+  `(moved, ready)`.  `moved` counts the writes that relocated still-queued
+  items to their new physical location (an empty payload counts too) and never
+  exceeds `max_moves`.  While the live count is above the target it returns
+  `(0, False)` so consumers can catch up.  Once the count is at or below the
+  target each call makes progress, and at most `3 * old_capacity` calls of
+  `shrink_step(1)` reach readiness.
+* `finish_shrink()` re-checks readiness at its own call boundary.  If work
+  remains (including a backlog or a not-yet-relocated message) it returns
+  `False` and keeps the old mapping length and progress; otherwise it switches
+  the file atomically and returns `True`.  The resulting file is a valid
+  `LOCALQ01` mapping of exactly the target geometry, keeps `max_payload`, and
+  is the same length as a freshly created target-capacity queue.  Until that
+  switch the original path keeps its old logical length.
+* With no shrink in progress, `shrink_step` and `finish_shrink` raise
+  `ShrinkError` with `.reason == 'no_shrink'`.
+* A bad message found while relocating raises `CorruptQueue`; the item is not
+  dropped or reordered and no new capacity is published.
+
+Any process may drive the steps: migration state lives beside the queue file,
+keyed by the canonical path, so an operator process may exit between calls and
+another one (or a plain `Queue(path)`) continues from the same progress.  The
+stage is a valid target-geometry mapping of its own; a step copies one live
+message into the next stage slot, so the counted moves are real writes to new
+physical locations (including empty messages).  Switching is done by holding
+the queue's exclusive `fcntl` lock and atomically replacing the path with the
+stage file; an operation that was already waiting on the old inode notices the
+new inode and retries on the switched file, so no success can land on the
+detached mapping.  A `Queue` object opened before the shrink keeps working
+after it; only the capacity changes, and smaller, further shrinks can start
+right away.
+
+Auxiliary migration files (a small state file under the queue's path and the
+stage mapping, which is exactly the target mapping length) are cleaned up on
+success.  Their total logical size therefore never exceeds the target mapping
+length plus a small constant, well inside the 1 MiB allowance.
+
 
 ## Grouped dispatch
 
