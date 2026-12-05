@@ -95,6 +95,24 @@ class CaptureBackpressure(Exception):
     """A put was refused because the capture holds all reserved slots."""
 
 
+class LeaseError(Exception):
+    """A lease-mode request was refused.
+
+    ``reason`` is one of:
+
+    * ``'not_enabled'`` -- :meth:`Queue.claim`/:meth:`Queue.ack` before
+      :meth:`Queue.enable_leases`;
+    * ``'lease_mode'`` -- the legacy :meth:`Queue.peek`/:meth:`Queue.take`
+      entry points after lease mode was enabled;
+    * structural conflict reasons (``'lease_active'`` ...) used when a
+      shrink/capture/dispatcher entry meets an active lease mode.
+    """
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
 SHRINK_STATE_SUFFIX = '.dqshrink-state'
 SHRINK_STAGE_SUFFIX = '.dqshrink-stage'
 
@@ -446,6 +464,9 @@ def _begin_shrink(path, target_capacity):
         state = _load_shrink_state(path)
         if state is not None:
             raise ShrinkError('active')
+        if _lease_state_exists(path):
+            raise ShrinkError('lease_active',
+                              'lease mode is active on this queue')
         if _load_capture_state(path) is not None:
             # A capture pins the slot layout; a shrink would move it.
             raise ShrinkError('capture_active')
@@ -941,9 +962,10 @@ class Queue:
             stream.truncate(HEADER.size + capacity * (SLOT.size + max_payload))
             stream.write(HEADER.pack(MAGIC, capacity, max_payload, 0, 0))
         # Drop auxiliary files from any previous queue that used this path so
-        # the fresh mapping never starts with an inherited shrink record.
+        # the fresh mapping never starts with an inherited migration record.
         _clear_migration(path)
         _clear_capture(path)
+        _clear_leases(path)
 
     def __init__(self, path):
         self.path = os.fspath(path)
@@ -983,6 +1005,11 @@ class Queue:
         if checkpoint is not None and not callable(checkpoint):
             raise ValueError('checkpoint must be callable or None')
         root = managed_root_for_path(self.path)
+        if root is None and _lease_state_exists(self.path):
+            # Lease mode keeps the original Queue.put entry point: producers
+            # never see tokens or acks.
+            _lease_put(self.path, payload)
+            return
         if root is None:
             _capture_put(self.path, payload, checkpoint)
             return
@@ -991,6 +1018,9 @@ class Queue:
             _raw_put(self.path, payload)
 
     def take(self):
+        if _lease_state_exists(self.path):
+            raise LeaseError('lease_mode',
+                             'queue is in lease mode; use claim/ack')
         root = managed_root_for_path(self.path)
         if root is None:
             return _raw_take(self.path)
@@ -1002,14 +1032,76 @@ class Queue:
         """Return the current head payload without consuming it.
 
         Returns ``None`` for an empty queue.  Like :meth:`take` it first
-        performs pending dispatcher recovery in a managed directory.
+        performs pending dispatcher recovery in a managed directory.  In lease
+        mode the legacy FIFO entry points are refused with
+        :class:`LeaseError` reason ``'lease_mode'``; consumers use
+        :meth:`claim` and :meth:`ack`.
         """
+        if _lease_state_exists(self.path):
+            raise LeaseError('lease_mode',
+                             'queue is in lease mode; use claim/ack')
         root = managed_root_for_path(self.path)
         if root is None:
             return _read_head(self.path)
         with directory_lock(root):
             _recover_locked(root)
             return _read_head(self.path)
+
+    # -- reliable leases ------------------------------------------------------
+
+    def enable_leases(self):
+        """Switch this independent queue to reliable claim/ack lease mode.
+
+        The mapping geometry, file length and every message already queued are
+        preserved; the existing FIFO is ingested into a durable sidecar ledger
+        in enqueue order.  Enabling is a one-time administrative step taken
+        with no concurrent operation; repeating it on an already enabled
+        queue is a no-op (any interrupted transaction is recovered first).
+
+        A queue attached to a :class:`Dispatcher` directory raises
+        ``ValueError``.  A live shrink raises :class:`ShrinkError` and a live
+        audit capture raises :class:`CaptureError`; the refusal changes
+        nothing.
+        """
+        if managed_root_for_path(self.path) is not None:
+            raise ValueError(
+                'lease mode is not supported for dispatcher-managed queues')
+        _enable_leases(self.path)
+        return None
+
+    def claim(self, now, ttl, *, checkpoint=None):
+        """Claim one task under a lease and return ``(token, payload)``.
+
+        ``now`` is a caller-monotonic integer millisecond timestamp in
+        ``0..2**53-1`` and ``ttl`` an integer in ``1..3600000`` (booleans
+        and other invalid values raise ``ValueError``).  Expired leases are
+        reclaimed first in original enqueue order, then the oldest waiting
+        task; at most 8 claimed-but-unacked tasks (expired ones included)
+        may be outstanding, so a fresh claim returns ``None`` while the limit
+        is saturated.  Returns ``None`` when no task is claimable.  Every
+        successful claim mints a fresh non-empty token whose deadline is
+        ``now + ttl``.  A body that fails validation raises
+        :class:`CorruptQueue` without changing claim state.
+
+        On success ``checkpoint`` (if given) is called with ``'prepared'``
+        after the recovery information is durable (an exit there rolls the
+        claim back) and with ``'published'`` after the lease decision is
+        durable (an exit there keeps the lease).
+        """
+        return _lease_claim(self.path, now, ttl, checkpoint)
+
+    def ack(self, token, now, *, checkpoint=None):
+        """Complete the task held by the current valid *token*.
+
+        Returns ``True`` exactly when *token* names the current lease of a
+        task whose deadline has not yet passed (``now < deadline``); that
+        task is completed and its capacity returned immediately.  Every other
+        token (unknown, stale/superseded, already acknowledged or expired)
+        returns ``False`` and changes nothing.  After the durable completion
+        decision and before returning, ``checkpoint('acknowledged')`` is called
+        when provided.
+        """
+        return _lease_ack(self.path, token, now, checkpoint)
 
     # -- live capacity shrink ------------------------------------------------
 
@@ -1074,6 +1166,9 @@ class Queue:
             raise CaptureError('managed_queue')
         with self._mapping() as mapped:
             capacity, max_payload, head, count = self._geometry(mapped)
+            if _lease_state_exists(self.path):
+                raise CaptureError('lease_active',
+                                   'lease mode is active on this queue')
             state = _load_capture_state(self.path)
             if state is not None:
                 state = _recover_capture_locked(self.path, mapped, state)
@@ -1182,6 +1277,392 @@ class Queue:
             _recover_capture_locked(self.path, mapped, state)
             _clear_capture(self.path)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Reliable leases
+#
+# Lease mode is an opt-in mode for an independent queue.  Producers keep
+# calling the original Queue.put; the mapping keeps its exact geometry and
+# logical length and remains the fixed-stride payload store.  A compact JSON
+# ledger beside the mapping is the authoritative record of:
+#
+#   * the persistent enqueue sequence (``seq``), which defines original
+#     order even when slots are reused out of ack order;
+#   * each active task's physical slot and slot header (length/checksum);
+#   * its status (waiting / leased), current token and deadline;
+#   * the at-most-8 outstanding lease generations;
+#   * one optional prepared-claim intent used by the two-stage claim
+#     checkpoint protocol.
+#
+# Every lease entry takes the same exclusive queue-file flock as the original
+# operations and first settles an interrupted transaction.  The ledger is
+# replaced atomically (temp file + rename + directory fsync), so a process
+# exit leaves either the pre-operation or the post-operation decision.  Acked
+# tasks are removed from the ledger at once, which returns their slot and
+# capacity immediately; the payload bytes stay in the mapping until the slot
+# is reused by a later put.  All new auxiliary files together stay far below
+# the 1 MiB logical-size budget: no payload is ever copied into them.
+# ---------------------------------------------------------------------------
+
+LEASE_STATE_SUFFIX = '.dqlease-state'
+LEASE_VERSION = 1
+MAX_OUTSTANDING_LEASES = 8
+LEASE_NOW_MAX = (1 << 53) - 1
+LEASE_TTL_MIN = 1
+LEASE_TTL_MAX = 3600000
+
+LEASE_WAITING = 'waiting'
+LEASED = 'leased'
+
+
+def _lease_state_path(path):
+    return _canonical(path) + LEASE_STATE_SUFFIX
+
+
+def _lease_state_tmp_path(path):
+    return _lease_state_path(path) + '.tmp'
+
+
+def _lease_state_exists(path):
+    """True when a published lease ledger is present for *path*."""
+    return os.path.isfile(_lease_state_path(path))
+
+
+def _clear_leases(path):
+    for target in (_lease_state_path(path), _lease_state_tmp_path(path)):
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+    _fsync_directory(os.path.dirname(_canonical(path)))
+
+
+def _validate_lease_now(now):
+    # type(...) is int exactly: bool is a subclass of int but must be rejected.
+    if type(now) is not int or not 0 <= now <= LEASE_NOW_MAX:
+        raise ValueError(
+            'now must be an integer millisecond timestamp in 0..%d'
+            % LEASE_NOW_MAX)
+
+
+def _validate_lease_ttl(ttl):
+    if type(ttl) is not int or not LEASE_TTL_MIN <= ttl <= LEASE_TTL_MAX:
+        raise ValueError('ttl must be an integer in %d..%d'
+                         % (LEASE_TTL_MIN, LEASE_TTL_MAX))
+
+
+def _validate_lease_checkpoint(checkpoint):
+    if checkpoint is not None and not callable(checkpoint):
+        raise ValueError('checkpoint must be callable or None')
+
+
+def _load_lease_state(path):
+    """Load and shape the lease ledger, or ``None`` when lease mode is off.
+
+    Callers hold the queue file lock.  An unreadable or inconsistent ledger
+    is reported as :class:`CorruptQueue`.
+    """
+    state_path = _lease_state_path(path)
+    try:
+        with open(state_path, 'rb') as stream:
+            payload = json.loads(stream.read().decode('utf-8'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise CorruptQueue('unreadable lease state') from exc
+
+    def invalid():
+        raise CorruptQueue('invalid lease state')
+
+    if not isinstance(payload, dict) or payload.get('v') != LEASE_VERSION:
+        invalid()
+    tok = payload.get('tok')
+    next_seq = payload.get('seq')
+    if type(tok) is not int or tok < 0 \
+            or type(next_seq) is not int or next_seq < 0:
+        invalid()
+    raw_tasks = payload.get('tasks')
+    if not isinstance(raw_tasks, list):
+        invalid()
+    tasks = []
+    seen_seq = set()
+    for item in raw_tasks:
+        if not isinstance(item, dict):
+            invalid()
+        seq = item.get('seq')
+        slot = item.get('slot')
+        length = item.get('len')
+        digest = item.get('crc')
+        status = item.get('st')
+        if type(seq) is not int or seq < 0 or seq in seen_seq:
+            invalid()
+        if type(slot) is not int or slot < 0:
+            invalid()
+        # The slot header is uint32; an over-long body is rejected by the
+        # slot reader at claim time rather than by the ledger.
+        if type(length) is not int or not 0 <= length <= 0xFFFFFFFF:
+            invalid()
+        if type(digest) is not int or not 0 <= digest <= 0xFFFFFFFF:
+            invalid()
+        if status not in (LEASE_WAITING, LEASED):
+            invalid()
+        token = item.get('tk')
+        deadline = item.get('dl')
+        if status == LEASED:
+            if not isinstance(token, str) or not token:
+                invalid()
+            if type(deadline) is not int or deadline < 0:
+                invalid()
+        else:
+            token = None
+            deadline = None
+        seen_seq.add(seq)
+        tasks.append({
+            'seq': seq, 'slot': slot, 'len': length, 'crc': digest,
+            'st': status, 'tk': token, 'dl': deadline,
+        })
+    pending = payload.get('pending_claim')
+    if pending is not None:
+        if not isinstance(pending, dict):
+            invalid()
+        pseq = pending.get('seq')
+        ptoken = pending.get('token')
+        pdeadline = pending.get('dl')
+        if (type(pseq) is not int or pseq < 0
+                or not isinstance(ptoken, str) or not ptoken
+                or type(pdeadline) is not int or pdeadline < 0):
+            invalid()
+        pending = {'seq': pseq, 'token': ptoken, 'dl': pdeadline}
+    return {
+        'v': LEASE_VERSION,
+        'tok': tok,
+        'seq': next_seq,
+        'tasks': tasks,
+        'pending_claim': pending,
+    }
+
+
+def _store_lease_state(path, state):
+    payload = {
+        'v': LEASE_VERSION,
+        'tok': state['tok'],
+        'seq': state['seq'],
+        'tasks': state['tasks'],
+        'pending_claim': state['pending_claim'],
+    }
+    data = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+    tmp = _lease_state_tmp_path(path)
+    _write_bytes_fsync(tmp, data)
+    os.replace(tmp, _lease_state_path(path))
+    _fsync_directory(os.path.dirname(_canonical(path)))
+
+
+def _recover_leases_locked(path, mapped, state):
+    """Settle an interrupted lease transaction; caller holds the queue lock."""
+    capacity, _max_payload, _head, _count = _geometry_of(mapped)
+    for task in state['tasks']:
+        if task['slot'] >= capacity:
+            raise CorruptQueue('lease state disagrees with queue geometry')
+    if state['pending_claim'] is not None:
+        # The prepared claim intent is durable but its lease decision was
+        # never published: discard the intent and return to the pre-claim
+        # state, so the task is claimable again (possibly as an expired
+        # reclaim of its previous lease).
+        state['pending_claim'] = None
+        _store_lease_state(path, state)
+    # Remove a torn staging file left by a process that died inside the
+    # atomic state write; the replaced main ledger is the last decision.
+    try:
+        os.unlink(_lease_state_tmp_path(path))
+    except FileNotFoundError:
+        pass
+    return state
+
+
+def _enable_leases(path):
+    """Ingest the current ring FIFO into a new lease ledger."""
+    with _locked_file(path) as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size < HEADER.size:
+            raise CorruptQueue('missing header')
+        with mmap.mmap(stream.fileno(), size) as mapped:
+            capacity, max_payload, head, count = _geometry_of(mapped)
+            state = _load_lease_state(path)
+            if state is not None:
+                # Repeated enable: finish any interrupted transaction and do
+                # not touch the ledger further.
+                return _recover_leases_locked(path, mapped, state)
+            if _load_shrink_state(path) is not None:
+                raise ShrinkError('active',
+                                  'a capacity shrink is active on this queue')
+            if _load_capture_state(path) is not None:
+                raise CaptureError('active',
+                                   'an audit capture is active on this queue')
+            tasks = []
+            for index in range(count):
+                slot = (head + index) % capacity
+                position = HEADER.size + slot * (SLOT.size + max_payload)
+                length, digest = SLOT.unpack_from(mapped, position)
+                # Preserve the raw slot header; payload validation happens in
+                # claim and raises CorruptQueue without altering claim state.
+                tasks.append({
+                    'seq': index,
+                    'slot': slot,
+                    'len': length,
+                    'crc': digest,
+                    'st': LEASE_WAITING,
+                    'tk': None,
+                    'dl': None,
+                })
+            state = {
+                'v': LEASE_VERSION,
+                'tok': 0,
+                'seq': count,
+                'tasks': tasks,
+                'pending_claim': None,
+            }
+            _store_lease_state(path, state)
+            return state
+
+
+def _select_claim_task(state, now):
+    """Choose the next task to claim per the lease ordering rules.
+
+    Expired current leases come first in original enqueue order and are
+    reclaimed even when the 8-lease cap is saturated (the generation count
+    does not grow).  Otherwise the oldest waiting task is chosen, and a fresh
+    claim is paused while eight leases are outstanding.
+    """
+    leased = [task for task in state['tasks'] if task['st'] == LEASED]
+    expired = sorted((task for task in leased if task['dl'] <= now),
+                     key=lambda task: task['seq'])
+    if expired:
+        return expired[0]
+    if len(leased) >= MAX_OUTSTANDING_LEASES:
+        return None
+    waiting = sorted((task for task in state['tasks']
+                      if task['st'] == LEASE_WAITING),
+                     key=lambda task: task['seq'])
+    if waiting:
+        return waiting[0]
+    return None
+
+
+def _new_lease_token(state):
+    # The persisted counter is the uniqueness backbone across processes and
+    # crashes; pid + random suffix makes retried prepared intents distinct
+    # even before the counter is published.
+    state['tok'] += 1
+    return 'lq-%d-%d-%s' % (state['tok'], os.getpid(),
+                            os.urandom(4).hex())
+
+
+def _lease_put(path, payload):
+    """Lease-mode producer entry: append one task and occupy one slot."""
+    if not isinstance(payload, bytes):
+        raise ValueError('payload must be bytes')
+    with _mapped(path) as mapped:
+        state = _load_lease_state(path)
+        if state is None:
+            raise LeaseError('not_enabled')
+        state = _recover_leases_locked(path, mapped, state)
+        capacity, max_payload, _head, _count = _geometry_of(mapped)
+        if len(payload) > max_payload:
+            raise ValueError('payload exceeds slot capacity')
+        # Every ledger task is received-but-uncompleted: ack removes it.
+        if len(state['tasks']) >= capacity:
+            raise QueueFull('all slots occupied by unfinished tasks')
+        occupied = {task['slot'] for task in state['tasks']}
+        slot = next(index for index in range(capacity)
+                   if index not in occupied)
+        # The payload store write lands before the ledger publish; a crash in
+        # between leaves an orphan slot that later puts reuse, while the
+        # ledger alone defines the pre/post operation state.
+        _write_slot(mapped, slot, payload, max_payload)
+        mapped.flush()
+        seq = state['seq']
+        state['seq'] = seq + 1
+        state['tasks'].append({
+            'seq': seq,
+            'slot': slot,
+            'len': len(payload),
+            'crc': zlib.crc32(payload),
+            'st': LEASE_WAITING,
+            'tk': None,
+            'dl': None,
+        })
+        _store_lease_state(path, state)
+
+
+def _lease_claim(path, now, ttl, checkpoint):
+    _validate_lease_now(now)
+    _validate_lease_ttl(ttl)
+    _validate_lease_checkpoint(checkpoint)
+    with _mapped(path) as mapped:
+        state = _load_lease_state(path)
+        if state is None:
+            raise LeaseError('not_enabled')
+        state = _recover_leases_locked(path, mapped, state)
+        capacity, max_payload, _head, _count = _geometry_of(mapped)
+        task = _select_claim_task(state, now)
+        if task is None:
+            return None
+        # Validate the body before publishing any claim decision; a corrupt
+        # slot raises CorruptQueue and leaves the lease state untouched.
+        payload = _slot_payload(mapped, task['slot'], capacity, max_payload)
+        token = _new_lease_token(state)
+        deadline = now + ttl
+
+        # Boundary 1: the proposed claim is durable as a prepared intent.
+        # An exit (or checkpoint exception) here is recovered as a rollback to
+        # the pre-claim state.
+        state['pending_claim'] = {'seq': task['seq'],
+                                  'token': token, 'dl': deadline}
+        _store_lease_state(path, state)
+        if checkpoint is not None:
+            checkpoint('prepared')
+
+        # Boundary 2: the lease decision itself is the atomic ledger publish.
+        # An exit here retains the lease until its deadline.
+        task['st'] = LEASED
+        task['tk'] = token
+        task['dl'] = deadline
+        state['pending_claim'] = None
+        _store_lease_state(path, state)
+        if checkpoint is not None:
+            checkpoint('published')
+        return token, payload
+
+
+def _lease_ack(path, token, now, checkpoint):
+    _validate_lease_now(now)
+    _validate_lease_checkpoint(checkpoint)
+    with _mapped(path) as mapped:
+        state = _load_lease_state(path)
+        if state is None:
+            raise LeaseError('not_enabled')
+        state = _recover_leases_locked(path, mapped, state)
+        target = None
+        if isinstance(token, str):
+            for task in state['tasks']:
+                if task['st'] == LEASED and task['tk'] == token:
+                    target = task
+                    break
+        if target is None:
+            # Unknown, empty, stale/superseded or already completed token.
+            return False
+        if now >= target['dl']:
+            # The lease has reached its deadline; the token can no longer
+            # complete the task and the next claim reclaims it.
+            return False
+        # Durable completion decision: removing the task releases its
+        # capacity and makes any later use of this token miss the ledger.
+        state['tasks'] = [task for task in state['tasks'] if task is not target]
+        _store_lease_state(path, state)
+        if checkpoint is not None:
+            checkpoint('acknowledged')
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -1644,6 +2125,11 @@ class Dispatcher:
                 if os.path.exists(queue_path):
                     # Make sure the original mapping is a readable queue.
                     _read_geometry(queue_path)
+                    if _lease_state_exists(queue_path):
+                        # Lease mode owns the slot accounting of this queue;
+                        # attaching a dispatcher would bypass the ledger.
+                        raise ValueError(
+                            'queue %r has lease mode enabled' % name)
                 else:
                     Queue.create(queue_path, DEFAULT_CAPACITY, DEFAULT_MAX_PAYLOAD)
             _write_json_atomic(registry, {
