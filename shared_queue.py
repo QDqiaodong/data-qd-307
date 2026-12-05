@@ -18,6 +18,20 @@ Directory layout for a managed root ``root``::
 All auxiliary files live inside ``root`` and their total logical size is
 kept proportional to the batch only (the staged results are the exact
 bytes that will be appended to the destination queues).
+
+An independent queue (one never attached with ``Dispatcher.create``) may
+additionally hold one audit capture at a time, keyed by the canonical
+queue path::
+
+    <queue>.dqcap-state         capture cursor and displacement bookkeeping
+    <queue>.dqcap-spill         displaced records preserved for the auditor
+                                (at most 8 slots of fixed stride)
+
+A capture pins the unclaimed messages of the queue at open time so an
+audit process can read them back in FIFO order while producers and
+consumers keep working on the same mapping.  The queue file keeps its
+exact length for the life of the capture and the capture side files stay
+well below 1 MiB in total logical size.
 """
 
 import fcntl
@@ -67,6 +81,18 @@ class ShrinkError(Exception):
     def __init__(self, reason, message=None):
         self.reason = reason
         super().__init__(message or reason)
+
+
+class CaptureError(Exception):
+    """A capture request was refused for a structural reason."""
+
+    def __init__(self, reason, message=None):
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+class CaptureBackpressure(Exception):
+    """A put was refused because the capture holds all reserved slots."""
 
 
 SHRINK_STATE_SUFFIX = '.dqshrink-state'
@@ -200,6 +226,9 @@ def _read_geometry(path):
 def _read_head(path):
     """Return the head payload (validated) or ``None`` when the queue is empty."""
     with _mapped(path) as mapped:
+        state = _load_capture_state(path)
+        if state is not None:
+            _recover_capture_locked(path, mapped, state)
         capacity, max_payload, head, count = _geometry_of(mapped)
         if count == 0:
             return None
@@ -417,6 +446,9 @@ def _begin_shrink(path, target_capacity):
         state = _load_shrink_state(path)
         if state is not None:
             raise ShrinkError('active')
+        if _load_capture_state(path) is not None:
+            # A capture pins the slot layout; a shrink would move it.
+            raise ShrinkError('capture_active')
         size = os.fstat(stream.fileno()).st_size
         with mmap.mmap(stream.fileno(), size) as mapped:
             capacity, max_payload, _head, _count = _geometry_of(mapped)
@@ -506,6 +538,308 @@ def _clear_migration(path):
             pass
 
 
+# ---------------------------------------------------------------------------
+# Audit capture
+#
+# A capture pins the unclaimed messages of an independent queue at open time
+# so an audit process can archive them in FIFO order while producers and
+# consumers keep working on the same mapping.  Records are addressed by the
+# physical slot they occupied when the capture opened: a record stays in its
+# original slot until a put reuses that slot, and a put that would overwrite
+# a still unconfirmed record first spills it to the side file.  The number
+# of displaced-but-unconfirmed records is bounded by ``max_displaced``
+# (1..8), so the spill file never exceeds 8 * (SLOT.size + 65536) bytes and
+# the whole capture footprint stays far below 1 MiB; the queue mapping keeps
+# its exact length and format for the life of the capture.
+#
+# Slot reuse needs no per-offset bookkeeping.  Puts write the ring in
+# circular order, so capture offsets are overwritten in order 0..n-1 and the
+# offset a put would displace follows from the live write pointer and the
+# capture-time head.  The only mutable state is the confirmed cursor, the
+# displacement high-water mark and an optional pending-put intent.  The
+# displaced-but-unconfirmed offsets always form the contiguous range
+# [cursor, displaced), whose size never exceeds max_displaced <= 8, so spill
+# slot ``offset % 8`` is collision-free.
+#
+# A put that first displaces an unconfirmed offset is a two-file
+# transaction: spill the old record (``prepared``), commit the intent to the
+# state file (``published``), then update the queue header.  Any later
+# operation on the queue finishes or rolls back an interrupted intent.
+# ---------------------------------------------------------------------------
+
+CAPTURE_STATE_SUFFIX = '.dqcap-state'
+CAPTURE_SPILL_SUFFIX = '.dqcap-spill'
+CAPTURE_VERSION = 1
+SPILL_SLOTS = 8
+SPILL_STRIDE = SLOT.size + 65536
+
+_CAPTURE_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,64}\Z')
+
+
+def _capture_state_path(path):
+    return _canonical(path) + CAPTURE_STATE_SUFFIX
+
+
+def _capture_spill_path(path):
+    return _canonical(path) + CAPTURE_SPILL_SUFFIX
+
+
+def _validate_capture_id(capture_id):
+    if not isinstance(capture_id, str) or _CAPTURE_ID_RE.fullmatch(capture_id) is None:
+        raise ValueError(
+            'capture_id must be 1..64 ASCII letters, digits, underscores or hyphens')
+
+
+def _load_capture_state(path):
+    """Return the active capture state for *path*, or ``None``.
+
+    Callers hold the queue file lock, which serializes capture changes.  An
+    unreadable or inconsistent state file is reported as CorruptQueue.
+    """
+    state_path = _capture_state_path(path)
+    try:
+        with open(state_path, 'rb') as stream:
+            payload = json.loads(stream.read().decode('utf-8'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise CorruptQueue('unreadable capture state') from exc
+
+    def invalid():
+        raise CorruptQueue('invalid capture state')
+
+    if not isinstance(payload, dict) or payload.get('version') != CAPTURE_VERSION:
+        invalid()
+    capture_id = payload.get('capture_id')
+    if not isinstance(capture_id, str) or _CAPTURE_ID_RE.fullmatch(capture_id) is None:
+        invalid()
+    max_displaced = payload.get('max_displaced')
+    capacity = payload.get('capacity')
+    max_payload = payload.get('max_payload')
+    if type(max_displaced) is not int or not 1 <= max_displaced <= SPILL_SLOTS:
+        invalid()
+    if type(capacity) is not int or not 1 <= capacity <= 4096:
+        invalid()
+    if type(max_payload) is not int or not 1 <= max_payload <= 65536:
+        invalid()
+    head0 = payload.get('head0')
+    n = payload.get('n')
+    cursor = payload.get('cursor')
+    displaced = payload.get('displaced')
+    if type(head0) is not int or not 0 <= head0 < capacity:
+        invalid()
+    if type(n) is not int or not 0 <= n <= capacity:
+        invalid()
+    if type(cursor) is not int or not 0 <= cursor <= n:
+        invalid()
+    if type(displaced) is not int or not 0 <= displaced <= n:
+        invalid()
+    pending = payload.get('pending_put')
+    if pending is not None:
+        if not isinstance(pending, dict):
+            invalid()
+        slot = pending.get('slot')
+        head = pending.get('head')
+        count = pending.get('count')
+        length = pending.get('length')
+        digest = pending.get('digest')
+        if type(slot) is not int or not 0 <= slot < capacity:
+            invalid()
+        if type(head) is not int or not 0 <= head < capacity:
+            invalid()
+        if type(count) is not int or not 0 <= count < capacity:
+            invalid()
+        if type(length) is not int or not 0 <= length <= max_payload:
+            invalid()
+        if type(digest) is not int or not 0 <= digest <= 0xFFFFFFFF:
+            invalid()
+        pending = {'slot': slot, 'head': head, 'count': count,
+                   'length': length, 'digest': digest}
+    return {
+        'version': CAPTURE_VERSION,
+        'capture_id': capture_id,
+        'max_displaced': max_displaced,
+        'capacity': capacity,
+        'max_payload': max_payload,
+        'head0': head0,
+        'n': n,
+        'cursor': cursor,
+        'displaced': displaced,
+        'pending_put': pending,
+    }
+
+
+def _store_capture_state(path, state):
+    payload = json.dumps(state, separators=(',', ':')).encode('utf-8')
+    state_path = _capture_state_path(path)
+    tmp = state_path + '.tmp'
+    _write_bytes_fsync(tmp, payload)
+    os.replace(tmp, state_path)
+    _fsync_directory(os.path.dirname(state_path))
+
+
+def _clear_capture(path):
+    for target in (_capture_state_path(path), _capture_state_path(path) + '.tmp',
+                   _capture_spill_path(path)):
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+    _fsync_directory(os.path.dirname(_canonical(path)))
+
+
+def _recover_capture_locked(path, mapped, state):
+    """Finish an interrupted capture-aware put; return the settled state.
+
+    The pending intent is the publish decision of a put that displaced a
+    capture offset: the queue slot and the state file were already written.
+    Recovery applies the missing queue-header update (or recognizes it as
+    already applied) and clears the intent, so the put survives exactly
+    once.  Also verifies that the capture still matches the queue geometry.
+    """
+    capacity, max_payload, head, count = _geometry_of(mapped)
+    if state['capacity'] != capacity or state['max_payload'] != max_payload:
+        raise CorruptQueue('capture state disagrees with the queue geometry')
+    pending = state['pending_put']
+    if pending is None:
+        return state
+    if (head, count) == (pending['head'], pending['count']):
+        position = HEADER.size + pending['slot'] * (SLOT.size + max_payload)
+        length, digest = SLOT.unpack_from(mapped, position)
+        if length != pending['length'] or digest != pending['digest']:
+            raise CorruptQueue('capture pending put payload is missing')
+        begin = position + SLOT.size
+        if zlib.crc32(bytes(mapped[begin:begin + length])) != digest:
+            raise CorruptQueue('capture pending put payload differs')
+        HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload, head, count + 1)
+        mapped.flush()
+    elif (head, count) != (pending['head'], pending['count'] + 1):
+        raise CorruptQueue('capture pending put disagrees with the queue geometry')
+    state['pending_put'] = None
+    _store_capture_state(path, state)
+    return state
+
+
+def _spill_capture_record(path, index, length, digest, payload):
+    """Persist one displaced record into spill slot *index* (fsynced)."""
+    block = SLOT.pack(length, digest) + payload
+    fd = os.open(_capture_spill_path(path), os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        view = memoryview(block)
+        offset = index * SPILL_STRIDE
+        while view:
+            written = os.pwrite(fd, view, offset)
+            view = view[written:]
+            offset += written
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_spill_record(path, index, max_payload):
+    try:
+        fd = os.open(_capture_spill_path(path), os.O_RDONLY)
+    except FileNotFoundError as exc:
+        raise CorruptQueue('capture spill file is missing') from exc
+    try:
+        header = os.pread(fd, SLOT.size, index * SPILL_STRIDE)
+        if len(header) < SLOT.size:
+            raise CorruptQueue('capture spill slot is missing')
+        length, digest = SLOT.unpack(header)
+        if length > max_payload:
+            raise CorruptQueue('invalid message length')
+        payload = os.pread(fd, length, index * SPILL_STRIDE + SLOT.size)
+        if len(payload) < length:
+            raise CorruptQueue('capture spill slot is truncated')
+        if zlib.crc32(payload) != digest:
+            raise CorruptQueue('message checksum differs')
+        return payload
+    finally:
+        os.close(fd)
+
+
+def _capture_put(path, payload, checkpoint):
+    """Capture-aware put for independent queues (the unmanaged path).
+
+    With no active capture this is exactly the original ``_raw_put``.  While
+    a capture is open, a put whose target slot still holds an unconfirmed
+    captured record first spills that record and goes through the
+    prepared/published checkpoint protocol; all other puts (slots that were
+    free when the capture opened, re-wraps into already displaced offsets
+    and displacements of already confirmed offsets) consume no reserved
+    quota and leave the capture state untouched.
+    """
+    if not isinstance(payload, bytes):
+        raise ValueError('payload must be bytes')
+    with _mapped(path) as mapped:
+        state = _load_capture_state(path)
+        if state is not None:
+            state = _recover_capture_locked(path, mapped, state)
+        capacity, max_payload, head, count = _geometry_of(mapped)
+        if len(payload) > max_payload:
+            raise ValueError('payload exceeds slot capacity')
+        shrink = _load_shrink_state(path)
+        # The original admission limit (capacity or shrink target) still
+        # takes priority over any capture backpressure.
+        if count >= _set_put_limit(shrink, capacity):
+            raise QueueFull('all slots occupied')
+        slot = (head + count) % capacity
+        if state is None:
+            _write_slot(mapped, slot, payload, max_payload)
+            HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload, head, count + 1)
+            return
+        n = state['n']
+        displaced = state['displaced']
+        cursor = state['cursor']
+        offset = (slot - state['head0']) % capacity
+        if offset >= n or offset < displaced:
+            # A slot that was free when the capture opened, or an offset
+            # already displaced being wrapped into again: no reserved quota
+            # is consumed and the capture state does not change.
+            _write_slot(mapped, slot, payload, max_payload)
+            HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload, head, count + 1)
+            return
+        if offset != displaced:
+            raise CorruptQueue('capture state disagrees with the queue geometry')
+        preserve = offset >= cursor
+        if preserve and displaced - cursor >= state['max_displaced']:
+            raise CaptureBackpressure(
+                'audit capture holds all %d reserved displacement slots'
+                % state['max_displaced'])
+        if preserve:
+            # Keep the still-unconfirmed record this put is about to
+            # overwrite; the spill slot is durable before the prepared
+            # checkpoint runs.  The raw slot header is copied so a corrupt
+            # record stays corrupt (and keeps failing validation on read).
+            position = HEADER.size + slot * (SLOT.size + max_payload)
+            old_length, old_digest = SLOT.unpack_from(mapped, position)
+            begin = position + SLOT.size
+            old_payload = bytes(mapped[begin:begin + min(old_length, max_payload)])
+            _spill_capture_record(path, offset % SPILL_SLOTS,
+                                  old_length, old_digest, old_payload)
+            if checkpoint is not None:
+                checkpoint('prepared')
+        _write_slot(mapped, slot, payload, max_payload)
+        mapped.flush()
+        state['displaced'] = displaced + 1
+        state['pending_put'] = {
+            'slot': slot,
+            'head': head,
+            'count': count,
+            'length': len(payload),
+            'digest': zlib.crc32(payload),
+        }
+        # The durable intent is the publish decision; recovery completes the
+        # header update if the process exits before it lands.
+        _store_capture_state(path, state)
+        if preserve and checkpoint is not None:
+            checkpoint('published')
+        HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload, head, count + 1)
+        mapped.flush()
+        state['pending_put'] = None
+        _store_capture_state(path, state)
+
+
 def _raw_put(path, payload):
     if not isinstance(payload, bytes):
         raise ValueError('payload must be bytes')
@@ -524,6 +858,9 @@ def _raw_put(path, payload):
 
 def _raw_take(path):
     with _mapped(path) as mapped:
+        state = _load_capture_state(path)
+        if state is not None:
+            _recover_capture_locked(path, mapped, state)
         capacity, max_payload, head, count = _geometry_of(mapped)
         if count == 0:
             return None
@@ -606,6 +943,7 @@ class Queue:
         # Drop auxiliary files from any previous queue that used this path so
         # the fresh mapping never starts with an inherited shrink record.
         _clear_migration(path)
+        _clear_capture(path)
 
     def __init__(self, path):
         self.path = os.fspath(path)
@@ -631,12 +969,22 @@ class Queue:
     def _geometry(mapped):
         return _geometry_of(mapped)
 
-    def put(self, payload):
+    def put(self, payload, *, checkpoint=None):
+        """Append *payload* to the FIFO, or raise :class:`QueueFull`.
+
+        On an independent queue with an active capture, a put that is about
+        to consume reserved displacement quota invokes ``checkpoint`` with
+        ``'prepared'`` and then ``'published'`` (see :meth:`start_capture`);
+        all other puts never call it.  The checkpoint may raise or exit the
+        process; the put is then recovered according to the stage reached.
+        """
         if not isinstance(payload, bytes):
             raise ValueError('payload must be bytes')
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError('checkpoint must be callable or None')
         root = managed_root_for_path(self.path)
         if root is None:
-            _raw_put(self.path, payload)
+            _capture_put(self.path, payload, checkpoint)
             return
         with directory_lock(root):
             _recover_locked(root)
@@ -705,6 +1053,135 @@ class Queue:
         """Switch to the target mapping when the migration is ready."""
         self._reject_managed(self.path)
         return _finish_shrink(self.path)
+
+    # -- audit capture -------------------------------------------------------
+
+    def start_capture(self, capture_id, max_displaced):
+        """Open an audit capture of this independent queue's backlog.
+
+        Pins the ``n`` currently unclaimed messages to fixed offsets
+        ``0..n-1`` in FIFO order and returns ``n``.  Only one capture may be
+        active per queue; reopening with the same id and ``max_displaced``
+        returns the original ``n`` and keeps the confirm cursor, while a
+        different id or quota raises :class:`CaptureError` with reason
+        ``'active'``.  A queue with a live shrink raises ``'shrinking'`` and
+        a managed queue raises ``'managed_queue'``.
+        """
+        _validate_capture_id(capture_id)
+        if type(max_displaced) is not int or not 1 <= max_displaced <= SPILL_SLOTS:
+            raise ValueError('max_displaced must be an integer in 1..%d' % SPILL_SLOTS)
+        if managed_root_for_path(self.path) is not None:
+            raise CaptureError('managed_queue')
+        with self._mapping() as mapped:
+            capacity, max_payload, head, count = self._geometry(mapped)
+            state = _load_capture_state(self.path)
+            if state is not None:
+                state = _recover_capture_locked(self.path, mapped, state)
+                if (state['capture_id'] == capture_id
+                        and state['max_displaced'] == max_displaced):
+                    return state['n']
+                raise CaptureError('active')
+            if _load_shrink_state(self.path) is not None:
+                raise CaptureError('shrinking')
+            state = {
+                'version': CAPTURE_VERSION,
+                'capture_id': capture_id,
+                'max_displaced': max_displaced,
+                'capacity': capacity,
+                'max_payload': max_payload,
+                'head0': head,
+                'n': count,
+                'cursor': 0,
+                'displaced': 0,
+                'pending_put': None,
+            }
+            _store_capture_state(self.path, state)
+            return count
+
+    def read_capture(self, capture_id, limit):
+        """Return ``(offset, items)`` for the capture opened as *capture_id*.
+
+        ``offset`` is the confirmed count; ``items`` is a tuple of up to
+        ``limit`` captured records starting at that offset (``(n, ())`` at
+        the end).  Reading never advances the cursor, and only records
+        pinned at open time can appear, even if their original slots were
+        since reused.  A record that fails validation raises
+        :class:`CorruptQueue` and leaves the cursor untouched.
+        """
+        _validate_capture_id(capture_id)
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise ValueError('limit must be an integer in 1..32')
+        with self._mapping() as mapped:
+            capacity, max_payload, _head, _count = self._geometry(mapped)
+            state = _load_capture_state(self.path)
+            if state is None or state['capture_id'] != capture_id:
+                raise CaptureError('not_found')
+            state = _recover_capture_locked(self.path, mapped, state)
+            cursor = state['cursor']
+            n = state['n']
+            displaced = state['displaced']
+            items = []
+            for offset in range(cursor, min(cursor + limit, n)):
+                if offset < displaced:
+                    # Displaced while unconfirmed: preserved in the spill.
+                    items.append(_read_spill_record(
+                        self.path, offset % SPILL_SLOTS, max_payload))
+                else:
+                    slot = (state['head0'] + offset) % capacity
+                    items.append(_slot_payload(mapped, slot, capacity, max_payload))
+            return cursor, tuple(items)
+
+    def confirm_capture(self, capture_id, offset, *, checkpoint=None):
+        """Mark the contiguous prefix up to *offset* as archived.
+
+        Returns the offset still awaiting archival (the new cursor).
+        Confirmations advance monotonically; a retry at or below the current
+        cursor returns it without any state change or checkpoint call.  When
+        the cursor does advance, the decision is durable before
+        ``checkpoint('confirmed')`` runs, so a process exit there keeps the
+        new cursor.  Confirming to ``n`` releases all reserved quota at once.
+        """
+        _validate_capture_id(capture_id)
+        if type(offset) is not int:
+            raise ValueError('offset must be an integer')
+        if checkpoint is not None and not callable(checkpoint):
+            raise ValueError('checkpoint must be callable or None')
+        with self._mapping() as mapped:
+            self._geometry(mapped)
+            state = _load_capture_state(self.path)
+            if state is None or state['capture_id'] != capture_id:
+                raise CaptureError('not_found')
+            state = _recover_capture_locked(self.path, mapped, state)
+            n = state['n']
+            if not 0 <= offset <= n:
+                raise ValueError('offset must be in 0..%d' % n)
+            cursor = state['cursor']
+            if offset <= cursor:
+                return cursor
+            state['cursor'] = offset
+            _store_capture_state(self.path, state)
+            if checkpoint is not None:
+                checkpoint('confirmed')
+            return offset
+
+    def close_capture(self, capture_id):
+        """Close the capture, releasing all reserved quota and side files.
+
+        Does not consume or alter the active queue.  Raises
+        :class:`CaptureError` with reason ``'not_found'`` when no matching
+        capture is in flight.
+        """
+        _validate_capture_id(capture_id)
+        with self._mapping() as mapped:
+            self._geometry(mapped)
+            state = _load_capture_state(self.path)
+            if state is None or state['capture_id'] != capture_id:
+                raise CaptureError('not_found')
+            # Finalize a possibly interrupted published put before dropping
+            # the bookkeeping, so its message is not lost.
+            _recover_capture_locked(self.path, mapped, state)
+            _clear_capture(self.path)
+        return None
 
 
 # ---------------------------------------------------------------------------

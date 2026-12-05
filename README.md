@@ -16,6 +16,9 @@ The original `Queue` API is preserved exactly:
 * A successful `take` immediately frees the slot; wraparound keeps FIFO order.
 * An independent queue can shrink its capacity in place: `begin_shrink`,
   `shrink_step` and `finish_shrink` (see "Live capacity shrink" below).
+* An independent queue can also be captured for audit while workers keep
+  running: `start_capture`, `read_capture`, `confirm_capture` and
+  `close_capture` (see "Audit capture" below).
 
 On top of that, `Dispatcher` merges messages from several source queues into
 one result per group and appends the result to a candidate destination queue,
@@ -140,6 +143,88 @@ Auxiliary migration files (a small state file under the queue's path and the
 stage mapping, which is exactly the target mapping length) are cleaned up on
 success.  Their total logical size therefore never exceeds the target mapping
 length plus a small constant, well inside the 1 MiB allowance.
+
+
+## Audit capture
+
+An independent queue (one whose directory was **not** attached with
+`Dispatcher.create`) can hand a consistent view of its backlog to an audit
+process while producers and consumers keep working on the same mapping:
+
+```python
+from shared_queue import (
+    CaptureBackpressure, CaptureError, Queue,
+)
+
+queue = Queue('/var/run/my-queue')      # any process may hold its own object
+
+n = queue.start_capture('audit-2026-05', 4)   # pin the n unclaimed messages
+offset, items = queue.read_capture('audit-2026-05', 32)
+# -> (0, (b'first', b'', ...))          # up to 32 records from the cursor
+archive(items)                          # the auditor writes them out
+next_offset = queue.confirm_capture('audit-2026-05', offset + len(items))
+queue.close_capture('audit-2026-05')    # release everything
+```
+
+Semantics:
+
+* `start_capture(capture_id, max_displaced)` pins the `n` messages that are
+  unclaimed at that moment to fixed offsets `0..n-1` in FIFO order and
+  returns `n`.  `capture_id` is 1..64 ASCII letters, digits, `_` or `-`;
+  `max_displaced` is an integer in 1..8 (no booleans).  Only one capture is
+  active per queue: reopening with the same id and quota returns the
+  original `n` and keeps the cursor (possibly in another process), while a
+  different id or quota raises `CaptureError` with `.reason == 'active'`.
+  A queue with a live shrink raises `'shrinking'`; a managed queue raises
+  `'managed_queue'`; a shrink started while a capture is open raises
+  `ShrinkError` with `.reason == 'capture_active'`.
+* `read_capture(capture_id, limit)` (`1 <= limit <= 32`) returns
+  `(offset, items)`: the confirmed count and up to `limit` records starting
+  there, `(n, ())` at the end.  Reading never advances the cursor.  Only
+  records pinned at open time can appear — even if a worker already claimed
+  them, their slot was reused, or a new message has identical bytes.  A
+  zero-length record is returned like any other.  A record that fails
+  validation raises `CorruptQueue` and leaves the cursor untouched.
+* `confirm_capture(capture_id, offset, *, checkpoint=None)` (`0 <= offset
+  <= n`) advances the confirmed cursor monotonically and returns the offset
+  still awaiting archival.  Retries at or below the cursor return it without
+  side effects.  Confirming to `n` releases all reserved quota at once; the
+  capture stays open (reading the end) until `close_capture`.
+* `close_capture(capture_id)` releases every reserved slot and removes the
+  capture's side files without touching the active queue.  Reads, confirms
+  and closes with no matching in-flight capture raise `CaptureError` with
+  `.reason == 'not_found'`.
+
+Slot reuse and backpressure: with capacity `C` and `n` pinned messages, the
+first `C-n` successful puts land in the slots that were free at open time;
+after that, puts reuse the slots of capture offsets `0..n-1` in order.  The
+first reuse of a still unconfirmed offset consumes one of the
+`max_displaced` reserved slots; confirming past the offset returns it;
+wrapping into the same offset again (or claiming the new message in it)
+consumes nothing more.  The original argument checks and `QueueFull` still
+take priority, but when the active queue has room and accepting would
+exceed the reserved quota, `put` raises `CaptureBackpressure` instead — the
+producer can distinguish "physically full" from "the auditor is holding the
+reuse slots" and retry after a confirm.  `peek`/`take` only ever see the
+active FIFO; captured records are never consumed by them.
+
+Crash boundaries: `Queue.put(payload, *, checkpoint=None)` invokes the
+checkpoint with `'prepared'` (the old record is preserved in a local file,
+the put not yet published — an exit here rolls the put back, quota
+included) and `'published'` (the publish decision is durable — an exit
+keeps the new message and the capture record exactly once) only on a
+successful put that first consumes reserved quota.  `confirm_capture` calls
+`checkpoint('confirmed')` when the cursor actually advances, after the
+decision is durable.  A checkpoint may raise or call `os._exit`; the next
+operation on the queue (from any process, including an already open `Queue`
+object) recovers to the exact stage boundary.  Rejected puts and confirm
+retries never call the checkpoint.
+
+The queue mapping keeps its exact length for the life of the capture.  The
+capture side files (`<queue>.dqcap-state` and `<queue>.dqcap-spill`, which
+holds at most 8 displaced records) stay far below 1 MiB in total logical
+size, including temporary files and anything left behind by an exited
+process.
 
 
 ## Grouped dispatch
