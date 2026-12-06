@@ -39,7 +39,9 @@ import json
 import mmap
 import os
 import re
+import select
 import shutil
+import stat
 import struct
 import time
 import zlib
@@ -111,6 +113,13 @@ class LeaseError(Exception):
     def __init__(self, reason, message=None):
         self.reason = reason
         super().__init__(message or reason)
+
+
+class WaitCancelled(Exception):
+    """A :func:`wait_take` call returned because its cancel pipe was ready.
+
+    No queue task and no byte of the cancel pipe is consumed.
+    """
 
 
 SHRINK_STATE_SUFFIX = '.dqshrink-state'
@@ -966,6 +975,7 @@ class Queue:
         _clear_migration(path)
         _clear_capture(path)
         _clear_leases(path)
+        _clear_wait_sidecars(path)
 
     def __init__(self, path):
         self.path = os.fspath(path)
@@ -1012,6 +1022,11 @@ class Queue:
             return
         if root is None:
             _capture_put(self.path, payload, checkpoint)
+            # A successful independent-queue put wakes every blocking
+            # wait_take watching this path.  The broadcast happens after the
+            # header commit and outside the queue lock, never blocks on a
+            # worker, and cannot mask a successful put.
+            _notify_waiters(self.path)
             return
         with directory_lock(root):
             _recover_locked(root)
@@ -1663,6 +1678,387 @@ def _lease_ack(path, token, now, checkpoint):
         if checkpoint is not None:
             checkpoint('acknowledged')
         return True
+
+
+# ---------------------------------------------------------------------------
+# Blocking multi-queue waits (wait_take)
+#
+# A waiter does not hold any queue lock while idle, so producers and ordinary
+# consumers are never blocked by sleeping workers.  Each live wait_take call
+# owns one dedicated named pipe (FIFO) beside the queue it watches; producers
+# merely try a non-blocking O_WRONLY open of every such FIFO and write one
+# byte, which is a broadcast: one notification reaches every waiter instead
+# of being consumed by a single reader.  Writes never block (the FIFO is
+# smaller than PIPE_BUF and the waiter drains it on every wakeup) and never
+# wait for a worker to read anything, so producers keep the plain put path.
+#
+# The waiter holds an exclusive flock on its own FIFO for the whole call.
+# Stale FIFOs left behind by a process that exited before cleaning up are
+# recognised during registration: an flock on them succeeds, so they are
+# reaped and do not consume the 32-waiter quota.
+# ---------------------------------------------------------------------------
+
+WAIT_DIR_SUFFIX = '.dqwait'
+WAIT_MAX_CALLS = 32
+WAIT_TIMEOUT_MAX = 3600
+WAIT_SOURCES_MAX = 8
+
+
+def _wait_dir(path):
+    return _canonical(path) + WAIT_DIR_SUFFIX
+
+
+def _clear_wait_sidecars(path):
+    """Remove every waiter sidecar for *path* (used by ``Queue.create``)."""
+    shutil.rmtree(_wait_dir(path), ignore_errors=True)
+
+
+def _list_wait_fifos(directory):
+    try:
+        names = os.listdir(directory)
+    except FileNotFoundError:
+        return []
+    return sorted(name for name in names
+                  if re.fullmatch(r'[0-9a-fA-F-]+\.fifo', name))
+
+
+def _acquire_wait_slot(directory):
+    """Register one live wait_take call against one watched queue.
+
+    Holds the directory's registration lock while counting live waiters.
+    A FIFO whose flock can be taken has no live owner and is stale; it is
+    removed before counting so dead waiters never occupy the quota.  On
+    success returns ``(fifo_path, read_fd, keep_fd)`` with the FIFO created
+    and an exclusive flock held on ``read_fd`` for the life of the call.
+    ``keep_fd`` is a private write end held by the waiter itself: without a
+    connected writer a FIFO read end always reports POLLHUP, which would make
+    a level-triggered poll return immediately instead of sleeping.
+    """
+    os.makedirs(directory, exist_ok=True)
+    register_lock = os.open(os.path.join(directory, 'register.lock'),
+                            os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(register_lock, fcntl.LOCK_EX)
+        live = 0
+        for name in _list_wait_fifos(directory):
+            fifo = os.path.join(directory, name)
+            try:
+                probe = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            try:
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    live += 1
+                    continue
+                # No live owner: the previous holder died without cleanup.
+                fcntl.flock(probe, fcntl.LOCK_UN)
+            finally:
+                os.close(probe)
+            try:
+                os.unlink(fifo)
+            except FileNotFoundError:
+                pass
+        if live >= WAIT_MAX_CALLS:
+            raise RuntimeError(
+                'at most %d live wait_take calls are supported per queue'
+                % WAIT_MAX_CALLS)
+        token = '%d-%x-%s.fifo' % (os.getpid(), time.time_ns(),
+                                   os.urandom(6).hex())
+        fifo = os.path.join(directory, token)
+        os.mkfifo(fifo, 0o600)
+        read_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            # A private write end keeps the read end connected so poll only
+            # returns on real data, never on a permanent hang-up.
+            keep_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except BaseException:
+            os.close(read_fd)
+            try:
+                os.unlink(fifo)
+            except FileNotFoundError:
+                pass
+            raise
+        try:
+            fcntl.flock(read_fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(keep_fd)
+            os.close(read_fd)
+            try:
+                os.unlink(fifo)
+            except FileNotFoundError:
+                pass
+            raise
+        return fifo, read_fd, keep_fd
+    finally:
+        fcntl.flock(register_lock, fcntl.LOCK_UN)
+        os.close(register_lock)
+
+
+def _release_wait_slot(fifo, read_fd, keep_fd):
+    try:
+        fcntl.flock(read_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(read_fd)
+        os.close(keep_fd)
+        try:
+            os.unlink(fifo)
+        except FileNotFoundError:
+            pass
+
+
+def _drain_fd(read_fd):
+    """Empty a waiter FIFO without ever blocking."""
+    while True:
+        try:
+            chunk = os.read(read_fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            return
+        if not chunk:
+            return
+
+
+def _notify_waiters(path):
+    """Best-effort broadcast to every live waiter of one queue.
+
+    Runs after a successful put, outside the queue lock.  Every failure mode
+    is swallowed: notifications are advisory hints to re-check, and a waiter
+    that missed one still re-examines the queues whenever any other event
+    fires or its timeout expires.  Nothing here blocks on a worker.
+    """
+    directory = _wait_dir(path)
+    for name in _list_wait_fifos(directory):
+        fifo = os.path.join(directory, name)
+        try:
+            write_fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            # ENXIO: the waiter died between listing and open; the stale
+            # FIFO is reaped at the next registration.  Other OS errors are
+            # equally harmless to a producer.
+            continue
+        try:
+            os.write(write_fd, b'\x00')
+        except BlockingIOError:
+            # The waiter has not drained earlier notifications yet, so it is
+            # already marked runnable and will re-check anyway.
+            pass
+        except OSError:
+            pass
+        finally:
+            os.close(write_fd)
+
+
+def _reject_when_managed_or_special(path):
+    if managed_root_for_path(path) is not None:
+        raise ValueError(
+            'wait_take does not support dispatcher-managed queues: %s' % path)
+    if os.path.isfile(_lease_state_path(path)):
+        raise ValueError(
+            'wait_take does not support lease-mode queues: %s' % path)
+    if os.path.isfile(_shrink_state_path(path)):
+        raise ValueError(
+            'wait_take does not support queues with an active shrink: %s'
+            % path)
+    if os.path.isfile(_capture_state_path(path)):
+        raise ValueError(
+            'wait_take does not support queues with an active capture: %s'
+            % path)
+
+
+def _validate_cancel_fd(cancel_fd):
+    if cancel_fd is None:
+        return None
+    if isinstance(cancel_fd, bool) or not isinstance(cancel_fd, int):
+        if not hasattr(cancel_fd, 'fileno'):
+            raise ValueError('cancel_fd must be an int file descriptor or None')
+        try:
+            cancel_fd = cancel_fd.fileno()
+        except (OSError, ValueError) as exc:
+            raise ValueError('cancel_fd is not an open file descriptor') from exc
+    if isinstance(cancel_fd, bool) or not isinstance(cancel_fd, int) or cancel_fd < 0:
+        raise ValueError('cancel_fd must be a non-negative file descriptor')
+    try:
+        stat_result = os.fstat(cancel_fd)
+    except OSError as exc:
+        raise ValueError('cancel_fd is not an open file descriptor') from exc
+    if not stat.S_ISFIFO(stat_result.st_mode):
+        raise ValueError('cancel_fd must be the read end of an anonymous pipe')
+    return cancel_fd
+
+
+def _validate_wait_timeout(timeout):
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise ValueError('timeout must be None or a real number of seconds')
+    value = float(timeout)
+    if value != value or value in (float('inf'), float('-inf')):
+        raise ValueError('timeout must be a finite real number')
+    if not 0 <= value <= WAIT_TIMEOUT_MAX:
+        raise ValueError('timeout must be between 0 and %d seconds'
+                         % WAIT_TIMEOUT_MAX)
+    return value
+
+
+def _decide_wait_take(canonical_paths):
+    """Atomic priority decision over all watched queues.
+
+    Locks every queue file once, in a canonical order that is independent of
+    the caller's priority, so concurrent waiters cannot deadlock.  With all
+    locks held it re-evaluates each queue head in priority order and takes
+    one task from the first non-empty queue.  A corrupt head raises
+    :class:`CorruptQueue` without consuming anything (lower-priority intact
+    queues stay untouched).  Returns ``(index, payload)`` or ``None``.
+    """
+    ordered = sorted(canonical_paths)
+    streams = []
+    try:
+        for path in ordered:
+            stream = open(path, 'r+b')
+            streams.append(stream)
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        # Re-validate the mapping under the locks we actually hold.
+        mappings = []
+        try:
+            for stream in streams:
+                size = os.fstat(stream.fileno()).st_size
+                if size < HEADER.size:
+                    raise CorruptQueue('missing header')
+                mappings.append(mmap.mmap(stream.fileno(), size))
+            by_path = {}
+            for path, stream, mapped in zip(ordered, streams, mappings):
+                by_path[path] = (stream, mapped)
+            for index, path in enumerate(canonical_paths):
+                _stream, mapped = by_path[path]
+                capacity, max_payload, head, count = _geometry_of(mapped)
+                if count == 0:
+                    continue
+                payload = _slot_payload(mapped, head, capacity, max_payload)
+                HEADER.pack_into(mapped, 0, MAGIC, capacity, max_payload,
+                                 (head + 1) % capacity, count - 1)
+                return index, payload
+            return None
+        finally:
+            for mapped in mappings:
+                mapped.close()
+    finally:
+        for stream in streams:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            finally:
+                stream.close()
+
+
+def wait_take(paths, timeout=None, *, cancel_fd=None, checkpoint=None):
+    """Block until one of the local *paths* has a task, then take it.
+
+    See the module README for the full contract; in short the call re-checks
+    every queue head in the caller's priority order each time a decision is
+    made, atomically with respect to ordinary :meth:`Queue.put`/:meth:`Queue.take`
+    and other ``wait_take`` calls, and sleeps on OS notifications (per-queue
+    waiter FIFOs), the cancel pipe or the monotonic deadline rather than
+    polling.  Returns ``(index, payload)``, ``None`` on timeout, or raises
+    :class:`WaitCancelled` without consuming anything.
+    """
+    if not isinstance(paths, (list, tuple)):
+        raise ValueError('paths must be a list or tuple of queue paths')
+    if not 1 <= len(paths) <= WAIT_SOURCES_MAX:
+        raise ValueError('paths must contain between 1 and %d queues'
+                         % WAIT_SOURCES_MAX)
+    if checkpoint is not None and not callable(checkpoint):
+        raise ValueError('checkpoint must be callable or None')
+    cancel_fd = _validate_cancel_fd(cancel_fd)
+    timeout_value = _validate_wait_timeout(timeout)
+
+    canonical_paths = []
+    seen = set()
+    for raw in paths:
+        if isinstance(raw, (str, os.PathLike)):
+            canonical = _canonical(raw)
+        else:
+            raise ValueError('each path must be str or os.PathLike')
+        if canonical in seen:
+            raise ValueError('duplicate queue path: %s' % raw)
+        seen.add(canonical)
+        canonical_paths.append(canonical)
+        if not os.path.isfile(canonical):
+            raise FileNotFoundError(canonical)
+    # Opening each mapping validates the geometry and the on-disk format for
+    # every watched queue before any waiter slot is reserved.
+    for canonical in canonical_paths:
+        _read_geometry(canonical)
+        _reject_when_managed_or_special(canonical)
+
+    deadline = None if timeout_value is None else time.monotonic() + timeout_value
+    first_round = True
+    registrations = []
+    try:
+        # Register before the first decision so a put landing after the empty
+        # check but before the first sleep still has a live FIFO to signal.
+        for canonical in canonical_paths:
+            registrations.append(_acquire_wait_slot(_wait_dir(canonical)))
+        while True:
+            if cancel_fd is not None:
+                readable, _flags = _poll_fd(cancel_fd, 0)
+                if readable:
+                    raise WaitCancelled('cancel pipe is readable or at EOF')
+            if not first_round and deadline is not None \
+                    and time.monotonic() >= deadline:
+                return None
+            decision = _decide_wait_take(canonical_paths)
+            if decision is not None:
+                for _fifo, read_fd, _keep in registrations:
+                    _drain_fd(read_fd)
+                return decision
+            # No work: release nothing but the queue locks (already released
+            # inside _decide_wait_take) and sleep on OS events.
+            if checkpoint is not None:
+                checkpoint('waiting')
+            if cancel_fd is not None:
+                readable, _flags = _poll_fd(cancel_fd, 0)
+                if readable:
+                    raise WaitCancelled('cancel pipe is readable or at EOF')
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                poll_timeout = min(remaining, WAIT_TIMEOUT_MAX) * 1000.0
+            else:
+                poll_timeout = None
+            poller = select.poll()
+            for _fifo, read_fd, _keep in registrations:
+                poller.register(read_fd, select.POLLIN)
+            if cancel_fd is not None:
+                poller.register(cancel_fd,
+                                select.POLLIN | select.POLLHUP | select.POLLERR)
+            events = poller.poll(poll_timeout)
+            if cancel_fd is not None and any(fd == cancel_fd for fd, _ in events):
+                raise WaitCancelled('cancel pipe is readable or at EOF')
+            if events:
+                # A queue notification: drain our own FIFO(s) so repeated
+                # notifications stay level-triggered, then re-decide.
+                for _fifo, read_fd, _keep in registrations:
+                    _drain_fd(read_fd)
+                if checkpoint is not None:
+                    checkpoint('notified')
+            first_round = False
+    finally:
+        for fifo, read_fd, keep_fd in registrations:
+            _release_wait_slot(fifo, read_fd, keep_fd)
+
+
+def _poll_fd(fd, timeout_ms):
+    """Return ``(readable, flags)`` for one descriptor without blocking."""
+    poller = select.poll()
+    poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+    events = poller.poll(timeout_ms)
+    if not events:
+        return False, 0
+    _woken_fd, flags = events[0]
+    return True, flags
 
 
 # ---------------------------------------------------------------------------

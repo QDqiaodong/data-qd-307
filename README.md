@@ -19,6 +19,9 @@ The original `Queue` API is preserved exactly:
 * An independent queue can also be captured for audit while workers keep
   running: `start_capture`, `read_capture`, `confirm_capture` and
   `close_capture` (see "Audit capture" below).
+* A worker can block over several independent queues at once without
+  polling: `wait_take(paths, timeout, *, cancel_fd, checkpoint)` (see
+  "Blocking waits over several queues" below).
 
 On top of that, `Dispatcher` merges messages from several source queues into
 one result per group and appends the result to a candidate destination queue,
@@ -351,6 +354,64 @@ size stays small: only the compact registry/lock/journal plus the staged
 result byte strings (the exact payloads appended to the destination queues).
 No queue mapping file is resized or copied, and the original
 `capacity`, `max_payload` and mapping length are preserved.
+
+## Blocking waits over several queues
+
+`wait_take(paths, timeout=None, *, cancel_fd=None, checkpoint=None)` lets a
+worker sleep until one of up to 8 independent, unmanaged queues has a task,
+then take exactly one.  Producers keep using the ordinary `Queue.put`; they
+never wait for a worker and no polling or resident service is involved.
+
+```python
+from shared_queue import wait_take, WaitCancelled
+
+r, w = os.pipe()                       # caller-owned anonymous pipe
+while True:
+    try:
+        index, body = wait_take([high, low], timeout=30, cancel_fd=r)
+    except WaitCancelled:
+        break                          # nothing was consumed
+    if index is None:                  # timeout expired with no task
+        continue
+    route = (high, low)[index]
+    ...
+```
+
+Semantics:
+
+* `paths` is a list or tuple of 1–8 existing ordinary independent queues,
+  given as `str`/`os.PathLike`; duplicates (compared by canonical path) raise
+  `ValueError`, missing files raise `FileNotFoundError`.  Queues with lease
+  mode, an audit capture, an active shrink, or dispatcher management are
+  refused with `ValueError` at entry.
+* Every decision re-evaluates the current heads in the caller's priority
+  order and takes one task from the first non-empty queue, returning
+  `(index, body)` (an empty byte string is a valid task).  The decision and
+  the take are one atomic operation against other `wait_take`, `put` and
+  `take` calls: a corrupt head raises `CorruptQueue`, stays in place, and
+  prevents lower-priority queues from being consumed.  A successful take
+  releases the slot immediately.
+* `timeout` is monotonic seconds: `None` waits forever; a finite real number
+  must be in `0..3600` (booleans are rejected).  `timeout=0` still takes a
+  task that is already present; an expired deadline returns `None` without
+  taking.
+* `cancel_fd` is the read end of an anonymous pipe.  When it is readable or
+  at EOF at a decision point, `WaitCancelled` is raised before any take; the
+  cancel bytes and every queue task stay readable.  Cancellation wins over
+  both the timeout and a ready task.
+* While idle the worker blocks in `poll(2)` on OS events: per-queue waiter
+  FIFOs in `<queue>.dqwait/`, the cancel pipe, or the deadline.  No queue
+  lock is held while sleeping, so producers and ordinary consumers are never
+  blocked.  A successful `put` broadcasts one byte to every waiter FIFO of
+  that queue; the notification only means "re-check", so a task stolen by
+  another consumer simply sends the waiter back to sleep.  A waiter that
+  stalls, is cancelled or exits never strands the other waiters, and dead
+  waiters (including `SIGKILL`) are reaped automatically and do not count
+  toward the limit of 32 live waiting calls per queue.
+* `checkpoint(stage)` is optional and always invoked outside the queue
+  locks: `'waiting'` before each event wait and `'notified'` after a queue
+  event unblocks a wait and before the next decision.  An exception from the
+  callback propagates to the caller with no task consumed.
 
 ## Concurrency
 
