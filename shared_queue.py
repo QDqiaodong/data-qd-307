@@ -1006,9 +1006,12 @@ class Queue:
 
         On an independent queue with an active capture, a put that is about
         to consume reserved displacement quota invokes ``checkpoint`` with
-        ``'prepared'`` and then ``'published'`` (see :meth:`start_capture`);
-        all other puts never call it.  The checkpoint may raise or exit the
-        process; the put is then recovered according to the stage reached.
+        ``'prepared'`` and then ``'published'`` (see :meth:`start_capture`).
+        On a lease-mode queue a successful put invokes ``checkpoint`` with
+        ``'enqueued'`` once the enqueue decision is durable and recoverable,
+        just before returning.  All other puts never call it.  The
+        checkpoint may raise or exit the process; the put is then recovered
+        according to the stage reached.
         """
         if not isinstance(payload, bytes):
             raise ValueError('payload must be bytes')
@@ -1017,8 +1020,9 @@ class Queue:
         root = managed_root_for_path(self.path)
         if root is None and _lease_state_exists(self.path):
             # Lease mode keeps the original Queue.put entry point: producers
-            # never see tokens or acks.
-            _lease_put(self.path, payload)
+            # never see tokens or acks.  A successful put wakes lease-queue
+            # waiters and reports the 'enqueued' checkpoint.
+            _lease_put(self.path, payload, checkpoint)
             return
         if root is None:
             _capture_put(self.path, payload, checkpoint)
@@ -1573,10 +1577,19 @@ def _new_lease_token(state):
                             os.urandom(4).hex())
 
 
-def _lease_put(path, payload):
-    """Lease-mode producer entry: append one task and occupy one slot."""
+def _lease_put(path, payload, checkpoint=None):
+    """Lease-mode producer entry: append one task and occupy one slot.
+
+    A successful put wakes every waiter registered on this queue (the
+    broadcast is synchronous, so it survives an immediate producer exit)
+    and then invokes ``checkpoint('enqueued')`` when one is given: the
+    enqueue decision is durable and recoverable at that point, so a
+    checkpoint that exits the process still keeps the new task exactly
+    once.  Rejected puts neither notify nor call the checkpoint.
+    """
     if not isinstance(payload, bytes):
         raise ValueError('payload must be bytes')
+    _validate_lease_checkpoint(checkpoint)
     with _mapped(path) as mapped:
         state = _load_lease_state(path)
         if state is None:
@@ -1608,6 +1621,12 @@ def _lease_put(path, payload):
             'dl': None,
         })
         _store_lease_state(path, state)
+        # The enqueue decision is durable now.  Wake waiters before the
+        # checkpoint so a producer that exits inside the callback still
+        # unblocks every consumer of the task it just published.
+        _notify_waiters(path)
+        if checkpoint is not None:
+            checkpoint('enqueued')
 
 
 def _lease_claim(path, now, ttl, checkpoint):
@@ -1675,6 +1694,9 @@ def _lease_ack(path, token, now, checkpoint):
         # capacity and makes any later use of this token miss the ledger.
         state['tasks'] = [task for task in state['tasks'] if task is not target]
         _store_lease_state(path, state)
+        # The freed slot and lease slot may unblock a waiting consumer;
+        # wake them before any checkpoint exit, like a successful put does.
+        _notify_waiters(path)
         if checkpoint is not None:
             checkpoint('acknowledged')
         return True

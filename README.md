@@ -413,6 +413,56 @@ Semantics:
   event unblocks a wait and before the next decision.  An exception from the
   callback propagates to the caller with no task consumed.
 
+## Socket broker for lease queues
+
+Some native workers can only be reached over a Unix socket.
+`queue_broker.serve(path, sources, *, send_buffer=8192)` runs one AF_UNIX
+stream listener (in the calling process) in front of 1–8 existing
+independent lease-mode queues, so socket workers and Python workers that
+call `Queue.put`/`claim`/`ack` directly share the same tasks, capacity,
+claim order and per-claim tokens.  `sources` maps names to queue paths;
+`send_buffer` becomes `SO_SNDBUF` on every accepted connection.  Up to 32
+connections are served concurrently, fully non-blocking: a worker that
+stalls mid-body never blocks the others, and its unaccepted offers are
+released (on disconnect, on the five-second accept deadline, or on service
+exit) without ever occupying a live lease.  The service restarts along the
+same socket path; leases already activated survive it and are reclaimed by
+their original deadlines.
+
+The wire protocol uses control frames (four-byte big-endian length plus a
+UTF-8 JSON array, at most 4096 bytes per frame; frames may span several
+reads/writes) with task bodies travelling separately:
+
+```text
+C: ["GET", ["high", "low"], 30000]   ttl in the lease range 1..3600000 ms
+S: ["WAIT"]                          nothing claimable; OFFER follows later
+S: ["OFFER", ticket, "high", 5]      then exactly 5 raw body bytes
+C: ["ACCEPT", ticket]                ttl starts only when the accept lands
+S: ["ACTIVE", "lq-17-..."]           the shared lease token
+C: ["ACK", "high", "lq-17-..."]      any connection may ack
+S: ["DONE", true]
+```
+
+`GET` picks the first claimable source in the listed order and, inside a
+source, follows the lease queue's own priority; tasks already offered to
+another connection are left to them first.  A bad candidate answers
+`["CORRUPT"]` (the task is neither claimed nor bypassed).  A ticket is
+valid only on its own connection for the exact task state it proposed:
+parallel claims, completions and the five-second accept deadline answer
+`["STALE"]`, and an accept can never claim a different task that later
+reused the slot or carries the same body.  Oversized frames and invalid
+requests close only the offending connection.
+
+While idle the broker sleeps in `poll` on connection events, on the
+per-queue waiter FIFOs (a successful lease `put`/`ack` in any process
+broadcasts there synchronously, so even a producer that exits inside the
+new `'enqueued'` checkpoint still wakes the broker) and on the nearest
+offer/lease deadline — it never scans the queues on a timer.  Bodies
+pending send/confirm use at most one 8 KiB user-space chunk per
+connection (256 KiB total); larger bodies are spilled to files under
+`<socket>.dqbroker/` (at most 32 × 64 KiB = 2 MiB, which also bounds
+anything a killed service leaves behind).
+
 ## Concurrency
 
 Every `Queue.put`/`take`/`peek` on a queue in an attached directory and every
